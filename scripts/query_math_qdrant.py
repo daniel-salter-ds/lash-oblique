@@ -12,11 +12,19 @@ import json
 import os
 import pathlib
 import sys
-import time
-import uuid
 
-import requests
 from qdrant_client import QdrantClient, models
+
+from obliq_common import (
+    DEFAULT_ENV_FILE,
+    DENSE_MODEL,
+    LATE_MODEL,
+    SPARSE_MODEL,
+    load_env_file,
+    openrouter_embeddings,
+    point_id,
+    read_jsonl,
+)
 
 try:
     from fastembed import LateInteractionTextEmbedding
@@ -25,17 +33,8 @@ except ImportError as exc:
         "missing fastembed; run `python3 -m pip install -r requirements.txt`"
     ) from exc
 
-OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
-DENSE_MODEL = "perplexity/pplx-embed-v1-4b"
-SPARSE_MODEL = "Qdrant/bm25"
-LATE_MODEL = "colbert-ir/colbertv2.0"
-POINT_NAMESPACE = uuid.UUID("47c85e95-6a1c-48dd-bfd9-4b7b4a61f487")
 DEFAULT_LIMIT = 300
 MAX_LIMIT = 300
-
-
-def point_id(subset: str, doc_id: str) -> str:
-    return str(uuid.uuid5(POINT_NAMESPACE, f"{subset}/{doc_id}"))
 
 
 def limit_value(payload: dict, default: int = DEFAULT_LIMIT, maximum: int = MAX_LIMIT) -> int:
@@ -46,25 +45,6 @@ def limit_value(payload: dict, default: int = DEFAULT_LIMIT, maximum: int = MAX_
 def candidate_pool_value(payload: dict, default: int = 1000, maximum: int = 2000) -> int:
     value = int(payload.get("candidate_pool", payload.get("prefetch_limit", default)))
     return max(1, min(value, maximum))
-
-
-def read_jsonl(path: pathlib.Path):
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                yield json.loads(line)
-
-
-def load_env_file(path: pathlib.Path) -> None:
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
 def hits(points):
@@ -103,30 +83,7 @@ class Searcher:
         return models.Filter(must=must)
 
     def dense_embed(self, texts: list[str]) -> list[list[float]]:
-        response = requests.post(
-            OPENROUTER_EMBEDDINGS_URL,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            json={"model": self.dense_model, "input": texts},
-            timeout=120,
-        )
-        if response.status_code == 429:
-            time.sleep(5)
-            response = requests.post(
-                OPENROUTER_EMBEDDINGS_URL,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={"model": self.dense_model, "input": texts},
-                timeout=120,
-            )
-        response.raise_for_status()
-        data = response.json()["data"]
-        data.sort(key=lambda item: item.get("index", 0))
-        return [[float(v) for v in item["embedding"]] for item in data]
+        return openrouter_embeddings(self.api_key, self.dense_model, texts)
 
     @property
     def late(self):
@@ -269,13 +226,13 @@ def main() -> None:
     parser.add_argument("--collection", default="obliq_analogues")
     parser.add_argument("--subset", default="math")
     parser.add_argument("--dense-model", default=DENSE_MODEL)
-    parser.add_argument("--env-file", default="/home/sam/code/lash/.env")
+    parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE))
     args = parser.parse_args()
     load_env_file(pathlib.Path(args.env_file))
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise SystemExit(
-            "OPENROUTER_API_KEY is required; set it or provide --env-file /home/sam/code/lash/.env"
+            f"OPENROUTER_API_KEY is required; set it or provide --env-file {DEFAULT_ENV_FILE}"
         )
     payload = json.load(sys.stdin)
     searcher = Searcher(args.qdrant_url, args.collection, args.subset, args.dense_model, api_key)

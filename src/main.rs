@@ -9,20 +9,23 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use lash::advanced::{ExecutionMode, ModeTurnOptions};
-use lash::persistence::{RuntimePersistence, SessionStoreCreateRequest, SessionStoreFactory};
-use lash::plugins::ToolOutputBudgetPluginFactory;
 use lash::plugins::{PluginFactory, PluginSpec, StaticPluginFactory};
-use lash::provider::{ProviderHandle, ProviderSpec, build_provider};
-use lash::tools::{ToolCall, ToolDefinition, ToolExecutionMode, ToolProvider, ToolResult};
-use lash::tracing::{JsonlTraceSink, TraceContext, TraceLevel, TraceSink};
-use lash::{LashCore, ModeId, ModePreset, SessionSpec, TurnInput, TurnOutput};
-use lash_export::{ExportFormat, load_session_from_paths, render};
-use lash_rlm_types::RlmTermination;
-use lash_sqlite_store::Store;
-use lash_subagents::{
-    CapabilityRegistry, LocalSubagentHost, StaticCapability, SubagentHost, SubagentsPluginFactory,
+use lash::provider::{ProviderFactory, ProviderHandle, ProviderSpec};
+use lash::rlm::RlmTurnBuilderExt;
+use lash::tools::{
+    LashlangToolBinding, StaticToolExecute, StaticToolProvider, ToolCall, ToolDefinition,
+    ToolDefinitionLashlangExt, ToolProvider, ToolResult, ToolScheduling,
 };
+use lash::tracing::{TraceContext, TraceLevel};
+use lash::{ModelSpec, RlmCore, SessionSpec, TurnInput, TurnOutput};
+use lash_export::{ExportFormat, load_session_from_paths, render};
+use lash_provider_anthropic::AnthropicProviderFactory;
+use lash_provider_google::GoogleOAuthProviderFactory;
+use lash_provider_openai::{
+    CodexProviderFactory, OpenAiCompatibleProviderFactory, OpenAiProviderFactory,
+};
+use lash_sqlite_store::{SqliteSessionStoreFactory, Store};
+use lash_subagents::{CapabilityRegistry, StaticCapability, SubagentsPluginFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -35,6 +38,7 @@ const DEFAULT_COLLECTION: &str = "obliq_analogues";
 const DEFAULT_MODEL: &str = "gpt-5.5";
 const DEFAULT_VARIANT: &str = "medium";
 const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
+const TOKIO_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 const SUBAGENT_CAPABILITY: &str = "explore";
 /// Source files that affect agent behavior. Their bytes are baked in at
 /// compile time and SHA'd to produce a stable cache key. Changing the
@@ -254,8 +258,16 @@ struct MetricsBundle {
     pooled: Metrics,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(TOKIO_WORKER_STACK_BYTES)
+        .build()
+        .context("build Tokio runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let args = Args::parse();
     match args.command {
@@ -401,6 +413,7 @@ async fn run_one_math_query(
     artifacts.create_parent_dirs()?;
     let store = Arc::new(
         Store::open(Path::new(&artifacts.session_db))
+            .await
             .with_context(|| format!("open {}", artifacts.session_db))?,
     );
     let tools = Arc::new(ObliqTools {
@@ -430,7 +443,11 @@ async fn run_one_math_query(
         variant,
         max_context_tokens,
         tools.clone(),
-        store.clone() as Arc<dyn RuntimePersistence>,
+        store.clone(),
+        Path::new(&artifacts.session_db)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
         PathBuf::from(&artifacts.trace_jsonl),
         &loaded.reference,
         &query,
@@ -443,7 +460,7 @@ async fn run_one_math_query(
             task.task_id,
             uuid::Uuid::new_v4()
         ))
-        .rlm()
+        .store(store.clone())
         .open()
         .await
         .context("open Lash RLM session")?;
@@ -456,15 +473,7 @@ async fn run_one_math_query(
             late_available,
             &description,
         )))
-        .mode_turn_options(
-            ModeTurnOptions::typed(
-                ExecutionMode::new("rlm"),
-                RlmTermination::SubmitRequired {
-                    schema: Some(schema),
-                },
-            )
-            .map_err(anyhow::Error::msg)?,
-        )
+        .require_submit_schema(schema)?
         .run()
         .await
         .context("run OBLIQ task")?;
@@ -485,7 +494,9 @@ async fn run_one_math_query(
         Path::new(&artifacts.session_db),
         Path::new(&artifacts.trace_jsonl),
         Path::new(&artifacts.trace_html),
-    ) {
+    )
+    .await
+    {
         eprintln!("warn: failed to render trace html: {err:#}");
     }
     let run_output = RunOutput {
@@ -509,51 +520,60 @@ async fn run_one_math_query(
         artifacts: artifacts.clone(),
     };
     if let Some(output) = output_path {
-        let json = serde_json::to_string_pretty(&run_output)?;
-        fs::write(&output, format!("{json}\n"))
-            .with_context(|| format!("write {}", output.display()))?;
+        write_pretty_json(&output, &run_output)?;
     }
     Ok(run_output)
+}
+
+fn write_pretty_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    fs::write(path, format!("{}\n", serde_json::to_string_pretty(value)?))
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+fn short_sha256_hex<I, B>(chunks: I) -> String
+where
+    I: IntoIterator<Item = B>,
+    B: AsRef<[u8]>,
+{
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    for chunk in chunks {
+        h.update(chunk.as_ref());
+    }
+    let out = h.finalize();
+    let mut s = String::with_capacity(12);
+    for b in &out[..6] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 /// 12-char hex prefix of SHA-256 over every source file that affects
 /// agent behavior. Compile-time captured via `include_bytes!`, so dirty
 /// edits invalidate the hash on the next `cargo build`.
 fn agent_spec_hash() -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(AGENT_MAIN_SRC);
-    h.update(AGENT_TOURNAMENT_SRC);
-    h.update(AGENT_QDRANT_SCRIPT);
-    let out = h.finalize();
-    let mut s = String::with_capacity(12);
-    for b in &out[..6] {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    let chunks: [&[u8]; 3] = [AGENT_MAIN_SRC, AGENT_TOURNAMENT_SRC, AGENT_QDRANT_SCRIPT];
+    short_sha256_hex(chunks)
 }
 
 /// Cache key combining agent source hash with the runtime config that
 /// also changes agent behavior or selected task scope.
 fn config_hash(model: &str, variant: &str, description: &str, selection: &str) -> String {
-    use sha2::{Digest, Sha256};
     let agent = agent_spec_hash();
-    let mut h = Sha256::new();
-    h.update(agent.as_bytes());
-    h.update(b":");
-    h.update(model.as_bytes());
-    h.update(b":");
-    h.update(variant.as_bytes());
-    h.update(b":");
-    h.update(description.as_bytes());
-    h.update(b":");
-    h.update(selection.as_bytes());
-    let out = h.finalize();
-    let mut s = String::with_capacity(12);
-    for b in &out[..6] {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    let chunks: [&[u8]; 9] = [
+        agent.as_bytes(),
+        b":",
+        model.as_bytes(),
+        b":",
+        variant.as_bytes(),
+        b":",
+        description.as_bytes(),
+        b":",
+        selection.as_bytes(),
+    ];
+    short_sha256_hex(chunks)
 }
 
 async fn run_math_batch(params: RunMathBatchParams) -> anyhow::Result<()> {
@@ -603,10 +623,7 @@ async fn run_math_batch(params: RunMathBatchParams) -> anyhow::Result<()> {
         "subsets": subsets,
         "tasks": tasks,
     });
-    let _ = fs::write(
-        scoped_output.join("_manifest.json"),
-        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
-    );
+    let _ = write_pretty_json(&scoped_output.join("_manifest.json"), &manifest);
     let output_dir = scoped_output;
 
     let task_index = load_task_index(&data_dir)?;
@@ -798,11 +815,7 @@ fn write_batch_summary(
         "per_query": per_query,
     });
     let path = output_dir.join("_batch_summary.json");
-    fs::write(
-        &path,
-        format!("{}\n", serde_json::to_string_pretty(&summary)?),
-    )
-    .with_context(|| format!("write {}", path.display()))?;
+    write_pretty_json(&path, &summary)?;
     let g_n10 = if scored > 0 {
         sum_g.ndcg_at_10 / n
     } else {
@@ -1006,17 +1019,23 @@ fn build_core(
     variant: String,
     max_context_tokens: usize,
     obliq_tools: Arc<ObliqTools>,
-    store: Arc<dyn RuntimePersistence>,
+    store: Arc<Store>,
+    artifact_dir: PathBuf,
     trace_path: PathBuf,
     task: &TaskRef,
     query: &QueryRow,
     description: &str,
-) -> anyhow::Result<LashCore> {
+) -> anyhow::Result<RlmCore> {
+    let model_spec = ModelSpec::from_token_limits(
+        model.clone(),
+        Some(variant.clone()),
+        max_context_tokens,
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
     let subagent_spec = SessionSpec::inherit()
-        .provider(provider.clone())
-        .model(model.clone(), Some(variant.clone()))
-        .max_context_tokens(max_context_tokens)
-        .mode(ExecutionMode::new("rlm"));
+        .provider_id(provider.kind())
+        .model(model_spec.clone());
     let list_async = Arc::new(ListAsyncHandlesTool);
     let registry = Arc::new(
         CapabilityRegistry::new().with(Arc::new(StaticCapability::new(
@@ -1024,40 +1043,46 @@ fn build_core(
             SessionSpec::inherit(),
         ))),
     );
-    let subagents = Arc::new(
-        SubagentsPluginFactory::new(
-            registry,
-            Arc::new(LocalSubagentHost::default()) as Arc<dyn SubagentHost>,
-        )
-        .with_session_spec(subagent_spec),
+    let subagents =
+        Arc::new(SubagentsPluginFactory::new(registry).with_session_spec(subagent_spec));
+    let obliq_tool_provider: Arc<dyn ToolProvider> = Arc::new(StaticToolProvider::new(
+        obliq_tools.definitions(),
+        (*obliq_tools).clone(),
+    ));
+    let tournament: Arc<dyn ToolProvider> = Arc::new(
+        TournamentRerankProvider::new(obliq_tools.clone(), description.to_string()).into_provider(),
     );
-    let tournament: Arc<dyn ToolProvider> = Arc::new(TournamentRerankProvider::new(
-        obliq_tools.clone(),
-        description.to_string(),
-    ));
-    let candidate_judge: Arc<dyn ToolProvider> = Arc::new(CandidateJudgeProvider::new(
-        obliq_tools.clone(),
-        description.to_string(),
-    ));
+    let candidate_judge: Arc<dyn ToolProvider> = Arc::new(
+        CandidateJudgeProvider::new(obliq_tools.clone(), description.to_string()).into_provider(),
+    );
+    let child_store_factory: Arc<dyn lash::persistence::SessionStoreFactory> = Arc::new(
+        SqliteSessionStoreFactory::new(artifact_dir.join("sessions")),
+    );
+    let attachment_store: Arc<dyn lash::persistence::AttachmentStore> = Arc::new(
+        lash::persistence::FileAttachmentStore::new(artifact_dir.join("attachments")),
+    );
+    let artifact_store: Arc<dyn lash::persistence::LashlangArtifactStore> = store.clone();
+    let process_env_store: Arc<dyn lash::persistence::ProcessExecutionEnvStore> = store.clone();
 
-    LashCore::builder()
-        .install_mode(ModePreset::rlm())
-        .default_mode(ModeId::rlm())
+    RlmCore::builder()
         .provider(provider)
-        .model(model, Some(variant))
-        .max_context_tokens(max_context_tokens)
-        .store_factory(Arc::new(ReusableStoreFactory { store }))
-        .trace_sink(Some(
-            Arc::new(JsonlTraceSink::new(trace_path)) as Arc<dyn TraceSink>
-        ))
+        .model(model_spec)
+        .child_store_factory(child_store_factory)
+        .attachment_store(attachment_store)
+        .process_env_store(process_env_store)
+        .effect_host(Arc::new(lash::durability::InlineEffectHost::default()))
+        .lashlang_artifact_store(artifact_store)
+        .trace_jsonl_path(trace_path)
         .trace_level(TraceLevel::Extended)
         .trace_context(trace_context_for_query(task, query))
-        .tools(obliq_tools)
-        .plugin(Arc::new(ToolOutputBudgetPluginFactory::default()))
-        .plugin(Arc::new(lash_llm_tools::LlmToolsPluginFactory))
+        .tools(obliq_tool_provider)
+        .plugin(Arc::new(lash_llm_tools::LlmToolsPluginFactory::default()))
         .plugin(Arc::new(StaticPluginFactory::new(
             "obliq_async_handles",
-            PluginSpec::new().with_tool_provider(list_async),
+            PluginSpec::new().with_tool_provider(Arc::new(StaticToolProvider::new(
+                vec![list_async_handles_tool_definition()],
+                (*list_async).clone(),
+            ))),
         )) as Arc<dyn PluginFactory>)
         .plugin(Arc::new(StaticPluginFactory::new(
             "obliq_tournament_rerank",
@@ -1070,20 +1095,6 @@ fn build_core(
         .plugin(subagents as Arc<dyn PluginFactory>)
         .build()
         .map_err(anyhow::Error::msg)
-}
-
-#[derive(Clone)]
-struct ReusableStoreFactory {
-    store: Arc<dyn RuntimePersistence>,
-}
-
-impl SessionStoreFactory for ReusableStoreFactory {
-    fn create_store(
-        &self,
-        _request: &SessionStoreCreateRequest,
-    ) -> Result<Arc<dyn RuntimePersistence>, String> {
-        Ok(Arc::clone(&self.store))
-    }
 }
 
 fn trace_context_for_query(task: &TaskRef, query: &QueryRow) -> TraceContext {
@@ -1307,8 +1318,7 @@ struct ObliqTools {
     late_available: bool,
 }
 
-#[async_trait]
-impl ToolProvider for ObliqTools {
+impl ObliqTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let modes_clause = if self.late_available {
             "\"hybrid\" | \"bm25\" | \"dense\" | \"late\""
@@ -1386,7 +1396,10 @@ impl ToolProvider for ObliqTools {
             ),
         ]
     }
+}
 
+#[async_trait]
+impl StaticToolExecute for ObliqTools {
     async fn execute(&self, call: ToolCall<'_>) -> ToolResult {
         let result = match call.name {
             "search" => self.dispatch_search(call.args).await,
@@ -1628,12 +1641,12 @@ fn sanitize_ranked_doc_ids(
     }
 }
 
-fn export_single_session_html(
+async fn export_single_session_html(
     store_path: &Path,
     trace_path: &Path,
     html_path: &Path,
 ) -> anyhow::Result<()> {
-    let session = load_session_from_paths(store_path, trace_path)?;
+    let session = load_session_from_paths(store_path, trace_path).await?;
     let html = render(&session, ExportFormat::Html);
     fs::write(html_path, html).with_context(|| format!("write {}", html_path.display()))?;
     Ok(())
@@ -1653,8 +1666,15 @@ fn obliq_tool(
     input_schema: Value,
     output_schema: Value,
 ) -> ToolDefinition {
-    ToolDefinition::raw(name, description, input_schema, output_schema)
-        .with_execution_mode(ToolExecutionMode::Parallel)
+    ToolDefinition::raw(
+        format!("tool:{name}"),
+        name,
+        description,
+        input_schema,
+        output_schema,
+    )
+    .with_lashlang_binding(LashlangToolBinding::new(["tools"], name))
+    .with_scheduling(ToolScheduling::Parallel)
 }
 
 fn search_match_item_schema() -> Value {
@@ -1687,14 +1707,11 @@ fn search_response_schema() -> Value {
     })
 }
 
+#[derive(Clone)]
 struct ListAsyncHandlesTool;
 
 #[async_trait]
-impl ToolProvider for ListAsyncHandlesTool {
-    fn definitions(&self) -> Vec<ToolDefinition> {
-        vec![list_async_handles_tool_definition()]
-    }
-
+impl StaticToolExecute for ListAsyncHandlesTool {
     async fn execute(&self, call: ToolCall<'_>) -> ToolResult {
         ToolResult::err_fmt(format_args!(
             "`{}` is handled by the RLM runtime and cannot run directly",
@@ -1705,6 +1722,7 @@ impl ToolProvider for ListAsyncHandlesTool {
 
 fn list_async_handles_tool_definition() -> ToolDefinition {
     ToolDefinition::raw(
+        "tool:list_async_handles",
         "list_async_handles",
         "List live lashlang async handles only. Returns `{ monitor: { monitor_id: handle }, subagent: { name: handle }, tool: { id: handle } }`; terminal, awaited, or cancelled handles are omitted.",
         ToolDefinition::default_input_schema(),
@@ -1719,11 +1737,11 @@ fn list_async_handles_tool_definition() -> ToolDefinition {
             "additionalProperties": false
         }),
     )
-    .with_execution_mode(ToolExecutionMode::Parallel)
+    .with_lashlang_binding(LashlangToolBinding::new(["tools"], "list_async_handles"))
+    .with_scheduling(ToolScheduling::Parallel)
 }
 
 fn resolve_provider(provider_id: Option<&str>) -> anyhow::Result<ProviderHandle> {
-    lash_providers_builtin::register_all();
     let config_path = lash_home().join("config.json");
     let config = load_provider_config(&config_path)?;
     let provider_kind = provider_id.unwrap_or(&config.active_provider);
@@ -1731,9 +1749,22 @@ fn resolve_provider(provider_id: Option<&str>) -> anyhow::Result<ProviderHandle>
         .providers
         .get(provider_kind)
         .ok_or_else(|| anyhow::anyhow!("provider `{provider_kind}` is not configured"))?;
-    build_provider(spec)
-        .map(ProviderHandle::new)
-        .map_err(anyhow::Error::msg)
+    materialize_provider_spec(spec).map_err(anyhow::Error::msg)
+}
+
+fn materialize_provider_spec(spec: &ProviderSpec) -> Result<ProviderHandle, String> {
+    let components = match spec.kind.as_str() {
+        "anthropic" => AnthropicProviderFactory.deserialize(spec.config.clone()),
+        "openai" => OpenAiProviderFactory.deserialize(spec.config.clone()),
+        "openai-compatible" => OpenAiCompatibleProviderFactory.deserialize(spec.config.clone()),
+        "codex" => CodexProviderFactory.deserialize(spec.config.clone()),
+        "google_oauth" => GoogleOAuthProviderFactory.deserialize(spec.config.clone()),
+        other => Err(format!(
+            "provider `{}` is not supported by this build",
+            other
+        )),
+    }?;
+    Ok(ProviderHandle::new(components))
 }
 
 #[derive(Debug, Deserialize)]

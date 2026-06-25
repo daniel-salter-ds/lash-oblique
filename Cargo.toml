@@ -11,8 +11,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
+futures-util = "0.3"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
@@ -20,10 +21,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 
-lash = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
-lash-export = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
-lash-llm-tools = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
-lash-providers-builtin = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
-lash-rlm-types = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
-lash-sqlite-store = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
-lash-subagents = { git = "https://github.com/SamGalanakis/lash", rev = "6d6aae19dff071c39e161e3787fa6639139e3bfb" }
+lash = { package = "lash-runtime", version = "0.1.0-alpha.74", features = ["rlm"] }
+lash-export = { git = "https://github.com/SamGalanakis/lash", tag = "v0.1.0-alpha.74" }
+lash-llm-tools = { version = "0.1.0-alpha.74", features = ["lashlang"] }
+lash-provider-anthropic = "0.1.0-alpha.74"
+lash-provider-google = "0.1.0-alpha.74"
+lash-provider-openai = "0.1.0-alpha.74"
+lash-sqlite-store = "0.1.0-alpha.74"
+lash-subagents = "0.1.0-alpha.74"

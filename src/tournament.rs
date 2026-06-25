@@ -2,17 +2,18 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use lash::direct::{
     DirectJsonSchema, DirectMessage, DirectOutputSpec, DirectPart, DirectRequest, DirectRole,
 };
 use lash::tools::{
-    ToolCall, ToolContext, ToolDefinition, ToolExecutionMode, ToolProvider, ToolResult,
+    LashlangToolBinding, StaticToolExecute, StaticToolProvider, ToolCall, ToolContext,
+    ToolDefinition, ToolDefinitionLashlangExt, ToolResult, ToolScheduling,
 };
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 use crate::ObliqTools;
 
@@ -47,6 +48,7 @@ impl CandidateJudgeProvider {
 
     pub fn tool_definition() -> ToolDefinition {
         ToolDefinition::raw(
+            "tool:judge_candidates",
             "judge_candidates",
             "Calibrate retrieval against a verifier predicate. Provide retrieved document ids \
              plus the latent pattern you are testing. Returns likely positives, \
@@ -108,10 +110,15 @@ impl CandidateJudgeProvider {
                 "additionalProperties": false
             }),
         )
-        .with_execution_mode(ToolExecutionMode::Parallel)
+        .with_lashlang_binding(LashlangToolBinding::new(["tools"], "judge_candidates"))
+        .with_scheduling(ToolScheduling::Parallel)
     }
 
-    async fn judge(&self, args: &Value, context: &ToolContext) -> Result<Value, String> {
+    pub fn into_provider(self) -> StaticToolProvider<Self> {
+        StaticToolProvider::new(vec![Self::tool_definition()], self)
+    }
+
+    async fn judge(&self, args: &Value, context: &ToolContext<'_>) -> Result<Value, String> {
         let verifier_predicate = args
             .get("verifier_predicate")
             .and_then(Value::as_str)
@@ -147,7 +154,8 @@ impl CandidateJudgeProvider {
             .await
             .map_err(|err| format!("failed to fetch doc texts: {err}"))?;
         let session_model = context
-            .session_model()
+            .sessions()
+            .model()
             .await
             .map_err(|err| format!("failed to read session model: {err}"))?;
 
@@ -156,7 +164,6 @@ impl CandidateJudgeProvider {
             &session_model.model,
             Some(DIRECT_RERANK_VARIANT),
             context.session_id(),
-            context.tool_call_id().map(str::to_string),
             &self.description,
             &verifier_predicate,
             &surface_bait,
@@ -170,11 +177,7 @@ impl CandidateJudgeProvider {
 }
 
 #[async_trait]
-impl ToolProvider for CandidateJudgeProvider {
-    fn definitions(&self) -> Vec<ToolDefinition> {
-        vec![Self::tool_definition()]
-    }
-
+impl StaticToolExecute for CandidateJudgeProvider {
     async fn execute(&self, call: ToolCall<'_>) -> ToolResult {
         match call.name {
             "judge_candidates" => match self.judge(call.args, call.context).await {
@@ -198,6 +201,7 @@ impl TournamentRerankProvider {
 
     pub fn tool_definition() -> ToolDefinition {
         ToolDefinition::raw(
+            "tool:tournament_rerank",
             "tournament_rerank",
             "Listwise tournament reranker. Takes labeled candidate pools (one per channel \
              or probe-set you ran). Each pool uses the same `matches` array returned by \
@@ -265,10 +269,15 @@ impl TournamentRerankProvider {
                 "additionalProperties": false
             }),
         )
-        .with_execution_mode(ToolExecutionMode::Parallel)
+        .with_lashlang_binding(LashlangToolBinding::new(["tools"], "tournament_rerank"))
+        .with_scheduling(ToolScheduling::Parallel)
     }
 
-    async fn rerank(&self, args: &Value, context: &ToolContext) -> Result<Value, String> {
+    pub fn into_provider(self) -> StaticToolProvider<Self> {
+        StaticToolProvider::new(vec![Self::tool_definition()], self)
+    }
+
+    async fn rerank(&self, args: &Value, context: &ToolContext<'_>) -> Result<Value, String> {
         let query = args
             .get("query")
             .and_then(Value::as_str)
@@ -303,7 +312,8 @@ impl TournamentRerankProvider {
             .map_err(|err| format!("failed to fetch doc texts: {err}"))?;
 
         let session_model = context
-            .session_model()
+            .sessions()
+            .model()
             .await
             .map_err(|err| format!("failed to read session model: {err}"))?;
 
@@ -312,7 +322,6 @@ impl TournamentRerankProvider {
             &session_model.model,
             Some(DIRECT_RERANK_VARIANT),
             context.session_id(),
-            context.tool_call_id().map(str::to_string),
             &self.description,
             &query,
             &docs,
@@ -328,11 +337,7 @@ impl TournamentRerankProvider {
 }
 
 #[async_trait]
-impl ToolProvider for TournamentRerankProvider {
-    fn definitions(&self) -> Vec<ToolDefinition> {
-        vec![Self::tool_definition()]
-    }
-
+impl StaticToolExecute for TournamentRerankProvider {
     async fn execute(&self, call: ToolCall<'_>) -> ToolResult {
         match call.name {
             "tournament_rerank" => match self.rerank(call.args, call.context).await {
@@ -433,11 +438,10 @@ fn pool_doc_ids(pool: &Value) -> Vec<String> {
     reason = "candidate judging needs the session context plus immutable calibration inputs"
 )]
 async fn judge_candidate_batch(
-    context: ToolContext,
+    context: ToolContext<'_>,
     model: &str,
     model_variant: Option<&str>,
     session_id: &str,
-    originating_tool_call_id: Option<String>,
     description: &str,
     verifier_predicate: &str,
     surface_bait: &[String],
@@ -536,13 +540,16 @@ async fn judge_candidate_batch(
             schema,
             strict: true,
         }),
+        generation: Default::default(),
         stream_events: None,
         session_id: Some(format!("{session_id}-judge")),
-        originating_tool_call_id,
+        caused_by: None,
+        replay: None,
     };
 
     let completion = context
-        .direct_completion(request, "judge_candidates")
+        .direct_completions()
+        .complete(request, "judge_candidates")
         .await
         .map_err(|err| format!("direct_completion failed: {err}"))?;
     let text = completion.text.trim();
@@ -634,11 +641,10 @@ fn truncate_for_prompt(text: &str, max_chars: usize) -> String {
     reason = "listwise benchmark orchestration passes independent run inputs explicitly"
 )]
 async fn run_tournament(
-    context: ToolContext,
+    context: ToolContext<'_>,
     model: &str,
     model_variant: Option<&str>,
     session_id: &str,
-    originating_tool_call_id: Option<String>,
     description: &str,
     query: &str,
     docs: &HashMap<String, String>,
@@ -658,7 +664,7 @@ async fn run_tournament(
             .map(|chunk| chunk.to_vec())
             .collect();
 
-        let mut tasks: JoinSet<(usize, Result<Vec<String>, String>)> = JoinSet::new();
+        let mut tasks: FuturesUnordered<_> = FuturesUnordered::new();
         for (idx, batch_ids) in batches.drain(..).enumerate() {
             let context = context.clone();
             let model = model.to_string();
@@ -668,8 +674,7 @@ async fn run_tournament(
             let query = query.to_string();
             let docs = docs.clone();
             let semaphore = semaphore.clone();
-            let originating = originating_tool_call_id.clone();
-            tasks.spawn(async move {
+            tasks.push(async move {
                 let _permit = match semaphore.acquire_owned().await {
                     Ok(permit) => permit,
                     Err(err) => return (idx, Err(format!("semaphore closed: {err}"))),
@@ -679,7 +684,6 @@ async fn run_tournament(
                     &model,
                     model_variant.as_deref(),
                     &session_id,
-                    originating,
                     &description,
                     &query,
                     &docs,
@@ -691,8 +695,7 @@ async fn run_tournament(
         }
 
         let mut completed: Vec<(usize, Result<Vec<String>, String>)> = Vec::new();
-        while let Some(joined) = tasks.join_next().await {
-            let pair = joined.map_err(|err| format!("rerank task join failed: {err}"))?;
+        while let Some(pair) = tasks.next().await {
             completed.push(pair);
         }
         completed.sort_by_key(|(idx, _)| *idx);
@@ -714,7 +717,6 @@ async fn run_tournament(
         model,
         model_variant,
         session_id,
-        originating_tool_call_id.clone(),
         description,
         query,
         docs,
@@ -736,11 +738,10 @@ async fn run_tournament(
     reason = "direct batch completion needs the session context plus immutable ranking inputs"
 )]
 async fn rank_batch(
-    context: ToolContext,
+    context: ToolContext<'_>,
     model: &str,
     model_variant: Option<&str>,
     session_id: &str,
-    originating_tool_call_id: Option<String>,
     description: &str,
     query: &str,
     docs: &HashMap<String, String>,
@@ -814,13 +815,16 @@ async fn rank_batch(
             schema,
             strict: true,
         }),
+        generation: Default::default(),
         stream_events: None,
         session_id: Some(format!("{session_id}-tr")),
-        originating_tool_call_id,
+        caused_by: None,
+        replay: None,
     };
 
     let completion = context
-        .direct_completion(request, "tournament_rerank")
+        .direct_completions()
+        .complete(request, "tournament_rerank")
         .await
         .map_err(|err| format!("direct_completion failed: {err}"))?;
 
