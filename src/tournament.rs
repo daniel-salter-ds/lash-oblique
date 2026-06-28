@@ -504,14 +504,12 @@ async fn judge_candidate_batch(
             },
             "surface_bait": {
                 "type": "array",
-                "items": { "type": "string" },
-                "maxItems": 20
+                "items": { "type": "string" }
             },
             "refined_predicate": { "type": "string" },
             "next_queries": {
                 "type": "array",
-                "items": { "type": "string" },
-                "maxItems": 8
+                "items": { "type": "string" }
             }
         }
     });
@@ -784,9 +782,7 @@ async fn rank_batch(
         "properties": {
             "ranked": {
                 "type": "array",
-                "items": { "type": "string" },
-                "minItems": n,
-                "maxItems": n
+                "items": { "type": "string" }
             }
         }
     });
