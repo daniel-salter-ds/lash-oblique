@@ -110,6 +110,8 @@ enum Command {
         description: String,
         #[arg(long)]
         output: Option<PathBuf>,
+        #[arg(long)]
+        task_instructions_file: Option<PathBuf>,
     },
     /// Run many tasks concurrently. Each task gets its own
     /// session.db, trace.jsonl, and output JSON. Writes a batch
@@ -157,6 +159,8 @@ enum Command {
         max_context_tokens: usize,
         #[arg(long, default_value = DEFAULT_DESCRIPTION)]
         description: String,
+        #[arg(long)]
+        task_instructions_file: Option<PathBuf>,
     },
     #[command(name = "eval-task", alias = "eval-math")]
     EvalMath {
@@ -283,7 +287,13 @@ async fn async_main() -> anyhow::Result<()> {
             max_context_tokens,
             description,
             output,
+            task_instructions_file,
         } => {
+            let task_instructions = match task_instructions_file {
+                Some(ref path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("reading task-instructions-file {}", path.display()))?,
+                None => String::new(),
+            };
             let provider = resolve_provider(provider_id.as_deref())?;
             let params = RunMathParams {
                 task: TaskRef::new(subset, task_id),
@@ -295,6 +305,7 @@ async fn async_main() -> anyhow::Result<()> {
                 max_context_tokens,
                 description,
                 output_path: output.clone(),
+                task_instructions,
             };
             let run_output = run_one_math_query(provider, params).await?;
             let json = serde_json::to_string_pretty(&run_output)?;
@@ -317,7 +328,13 @@ async fn async_main() -> anyhow::Result<()> {
             variant,
             max_context_tokens,
             description,
+            task_instructions_file,
         } => {
+            let task_instructions = match task_instructions_file {
+                Some(ref path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("reading task-instructions-file {}", path.display()))?,
+                None => String::new(),
+            };
             run_math_batch(RunMathBatchParams {
                 tasks,
                 subsets,
@@ -333,6 +350,7 @@ async fn async_main() -> anyhow::Result<()> {
                 variant,
                 max_context_tokens,
                 description,
+                task_instructions,
             })
             .await?;
         }
@@ -371,6 +389,9 @@ struct RunMathParams {
     /// caller is responsible for printing/handling the returned
     /// `RunOutput` themselves.
     output_path: Option<PathBuf>,
+    /// When set, replaces the hardcoded strategy sections in the agent
+    /// prompt. Empty string preserves existing behaviour.
+    task_instructions: String,
 }
 
 struct RunMathBatchParams {
@@ -388,6 +409,7 @@ struct RunMathBatchParams {
     variant: String,
     max_context_tokens: usize,
     description: String,
+    task_instructions: String,
 }
 
 async fn run_one_math_query(
@@ -404,6 +426,7 @@ async fn run_one_math_query(
         max_context_tokens,
         description,
         output_path,
+        task_instructions,
     } = params;
     let loaded = load_task(&data_dir, &task)?;
     let query = loaded.query;
@@ -472,6 +495,7 @@ async fn run_one_math_query(
             &excluded,
             late_available,
             &description,
+            &task_instructions,
         )))
         .require_submit_schema(schema)?
         .run()
@@ -559,10 +583,18 @@ fn agent_spec_hash() -> String {
 }
 
 /// Cache key combining agent source hash with the runtime config that
-/// also changes agent behavior or selected task scope.
-fn config_hash(model: &str, variant: &str, description: &str, selection: &str) -> String {
+/// also changes agent behavior or selected task scope. `task_instructions`
+/// must be included so that runs with different prompt variants land in
+/// separate output directories. Pass an empty string when the flag is absent.
+fn config_hash(
+    model: &str,
+    variant: &str,
+    description: &str,
+    task_instructions: &str,
+    selection: &str,
+) -> String {
     let agent = agent_spec_hash();
-    let chunks: [&[u8]; 9] = [
+    let chunks: [&[u8]; 11] = [
         agent.as_bytes(),
         b":",
         model.as_bytes(),
@@ -570,6 +602,8 @@ fn config_hash(model: &str, variant: &str, description: &str, selection: &str) -
         variant.as_bytes(),
         b":",
         description.as_bytes(),
+        b":",
+        task_instructions.as_bytes(),
         b":",
         selection.as_bytes(),
     ];
@@ -592,6 +626,7 @@ async fn run_math_batch(params: RunMathBatchParams) -> anyhow::Result<()> {
         variant,
         max_context_tokens,
         description,
+        task_instructions,
     } = params;
 
     let selection_key = tasks
@@ -604,7 +639,7 @@ async fn run_math_batch(params: RunMathBatchParams) -> anyhow::Result<()> {
     // hit the existing files via `--skip-existing`, and any code/config
     // change automatically opens a fresh cache slot.
     let agent_hash = agent_spec_hash();
-    let cfg_hash = config_hash(&model, &variant, &description, &selection_key);
+    let cfg_hash = config_hash(&model, &variant, &description, &task_instructions, &selection_key);
     let scoped_output = output_dir.join(&cfg_hash);
     fs::create_dir_all(&scoped_output)
         .with_context(|| format!("create {}", scoped_output.display()))?;
@@ -680,6 +715,7 @@ async fn run_math_batch(params: RunMathBatchParams) -> anyhow::Result<()> {
             max_context_tokens,
             description: description.clone(),
             output_path: Some(RunArtifacts::output_path_in_dir(&output_dir, task)),
+            task_instructions: task_instructions.clone(),
         };
         let task_owned = task.clone();
         tasks_join.spawn(async move {
@@ -1121,6 +1157,7 @@ fn run_prompt(
     excluded: &BTreeSet<String>,
     late_available: bool,
     description: &str,
+    task_instructions: &str,
 ) -> String {
     let excluded_text = if excluded.is_empty() {
         "No document IDs are excluded for this query.".to_string()
@@ -1130,13 +1167,15 @@ fn run_prompt(
             excluded.iter().cloned().collect::<Vec<_>>().join(", ")
         )
     };
-    let late_note = if late_available {
-        "The `late` search mode is available for optional single-channel diversity probes."
-    } else {
-        "The `late` search mode is not available; use `hybrid`, `bm25`, or `dense`."
-    };
-    format!(
-        r#"You are running one query from a retrieval benchmark.
+
+    if task_instructions.is_empty() {
+        let late_note = if late_available {
+            "The `late` search mode is available for optional single-channel diversity probes."
+        } else {
+            "The `late` search mode is not available; use `hybrid`, `bm25`, or `dense`."
+        };
+        format!(
+            r#"You are running one query from a retrieval benchmark.
 
 # Relevance description (what makes a document relevant)
 {description}
@@ -1250,13 +1289,59 @@ Work like a high-recall retrieval agent, not a linear search script. Keep a smal
 submit {{ ranked_doc_ids: [/* exactly 100 strings */] }}
 ```
 "#,
-        description = description,
-        query_id = query.id,
-        excluded_text = excluded_text,
-        query_text = query.text,
-        corpus_docs = stats.corpus_docs,
-        late_note = late_note,
-    )
+            description = description,
+            query_id = query.id,
+            excluded_text = excluded_text,
+            query_text = query.text,
+            corpus_docs = stats.corpus_docs,
+            late_note = late_note,
+        )
+    } else {
+        format!(
+            r#"You are running one query from a retrieval benchmark.
+
+# Relevance description (what makes a document relevant)
+{description}
+
+# Task instructions
+{task_instructions}
+
+# Query
+id: `{query_id}`
+{excluded_text}
+
+text:
+{query_text}
+
+# Corpus
+The searchable corpus has {corpus_docs} documents. Every submitted id must come from a tool result. Submit exactly 100 unique, non-excluded ids ranked best first.
+
+# Hard rules
+- Every submitted id comes from a tool result.
+- Do not rely on one initial search. High recall comes from multiple independent retrieval hypotheses.
+- Do not print whole documents, whole result objects, or whole match lists. Use `slice(...)` and projected records with rank, doc_id, score, and short text snippets.
+- Do not rerank immediately after a failed calibration. Widen first.
+- Use `judge_candidates` before `discover_docs` or `tournament_rerank`.
+- Use `llm_query` for small, explicit judgments over snippets; use subagents for independent hypothesis-family searches when helpful.
+- Lashlang has no `while` loop. Use bounded `for` loops over lists or `range(...)`.
+- Use `tournament_rerank`; do not hand-rank the final list.
+- Keep candidate pools separate; tournament dedupes and preserves a recall reservoir across pools.
+- `discover_docs` context pairs use document text, not document ids.
+- Submit exactly 100 unique, non-excluded ids. If `tournament_rerank` returns fewer than 100, fill the tail with the next-best candidates from your raw pools (in any reasonable order).
+
+# Submission
+```lashlang
+submit {{ ranked_doc_ids: [/* exactly 100 strings */] }}
+```
+"#,
+            description = description,
+            task_instructions = task_instructions,
+            query_id = query.id,
+            excluded_text = excluded_text,
+            query_text = query.text,
+            corpus_docs = stats.corpus_docs,
+        )
+    }
 }
 
 fn output_schema() -> Value {
@@ -1940,4 +2025,50 @@ fn recall_at(ranked: &[String], gold: &HashMap<String, f64>, k: usize) -> f64 {
         .collect::<BTreeSet<_>>()
         .len();
     seen as f64 / gold.len() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_query() -> QueryRow {
+        QueryRow {
+            id: "test-q001".to_string(),
+            text: "A test query about mathematics.".to_string(),
+        }
+    }
+
+    fn dummy_stats() -> MathStats {
+        MathStats { corpus_docs: 42_000 }
+    }
+
+    #[test]
+    fn config_hash_is_deterministic() {
+        let h1 = config_hash("model-a", "medium", "some description", "my instructions", "tasks:q001");
+        let h2 = config_hash("model-a", "medium", "some description", "my instructions", "tasks:q001");
+        assert_eq!(h1, h2, "identical inputs must produce identical hashes");
+    }
+
+    #[test]
+    fn config_hash_differs_on_task_instructions() {
+        let h1 = config_hash("model-a", "medium", "same desc", "instructions version A", "tasks:q001");
+        let h2 = config_hash("model-a", "medium", "same desc", "instructions version B", "tasks:q001");
+        assert_ne!(h1, h2, "different task_instructions must produce different hashes");
+    }
+
+    #[test]
+    fn run_prompt_empty_instructions_preserves_hardcoded_sections() {
+        let query = dummy_query();
+        let stats = dummy_stats();
+        let excluded = BTreeSet::new();
+        let prompt = run_prompt(&query, &stats, &excluded, false, "desc", "");
+        assert!(
+            prompt.contains("Latent attribute:"),
+            "empty task_instructions must include the hardcoded Retrieval Vocabulary section"
+        );
+        assert!(
+            prompt.contains("Hypothesis Diversity"),
+            "empty task_instructions must include the hardcoded Hypothesis Diversity section"
+        );
+    }
 }
